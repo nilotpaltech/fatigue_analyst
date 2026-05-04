@@ -1,7 +1,7 @@
 """
 visualizations.py
 -----------------
-All Plotly chart factory functions for the Fatigue-Efficiency Frontier app.
+All Plotly chart factory functions for the Fatigue-Efficiency Analyst app.
 
 Design principles:
 • Every function returns a go.Figure — fully self-contained, ready for
@@ -198,7 +198,7 @@ def scatter_fatigue_vs_efficiency(
             ))
 
     layout = _base_layout(
-        title=f"Fatigue–Efficiency Frontier  {'· ' + player if player else '(Squad View)'}",
+        title=f"Fatigue–Efficiency Analyst  {'· ' + player if player else '(Squad View)'}",
         xlab="Fatigue Score  (DSSH Index)",
         ylab="Technical Efficiency  (%)",
     )

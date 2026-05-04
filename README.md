@@ -1,4 +1,4 @@
-# ⚡ The Fatigue-Efficiency Frontier
+# ⚡ The Fatigue-Efficiency Analyst
 
 **Bundesliga & Premier League Physical Load Analytics Platform**
 
@@ -27,7 +27,7 @@ football players — using the **DSSH Fatigue Index** and LOESS regression.
 ### 1. Clone / download the project
 ```bash
 git clone <repo-url>
-cd fatigue_frontier
+cd fatigue_analyst
 ```
 
 ### 2. Create a virtual environment (recommended)
@@ -53,7 +53,7 @@ Open `http://localhost:8501` in your browser.
 ## 🗂️ Project Structure
 
 ```
-fatigue_frontier/
+fatigue_analyst/
 ├── app.py                    # Streamlit entry point
 ├── requirements.txt
 ├── README.md

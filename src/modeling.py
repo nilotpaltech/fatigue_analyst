@@ -1,7 +1,7 @@
 """
 modeling.py
 -----------
-Statistical modelling layer for the Fatigue-Efficiency Frontier.
+Statistical modelling layer for the Fatigue-Efficiency Analysis.
 
 Models implemented
 ──────────────────

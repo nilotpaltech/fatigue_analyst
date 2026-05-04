@@ -1,1 +1,1 @@
-# Fatigue-Efficiency Frontier · Source Package
+# Fatigue-Efficiency Analyst · Source Package

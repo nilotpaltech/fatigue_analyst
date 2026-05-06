@@ -1,7 +1,7 @@
 """
 app.py
 ──────
-The Fatigue-Efficiency Frontier
+The Fatigue-Efficiency Analyst
 Bundesliga & EPL Physical Load Analytics Platform
 
 Run with:
@@ -137,7 +137,7 @@ def _style_purples(series: pd.Series, vmin: float = 0, vmax: float = 20) -> list
 # Page config
 # ─────────────────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="The Fatigue-Efficiency Frontier",
+    page_title="The Fatigue-Efficiency Analyst",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -260,7 +260,7 @@ with st.sidebar:
     <div style="padding:12px 0 6px 0;">
       <span style="font-size:1.6rem;">⚡</span>
       <span style="font-size:1.1rem; font-weight:700; color:#58a6ff;">
-        Fatigue-Efficiency Frontier
+        Fatigue-Efficiency Analyst
       </span>
     </div>
     <p style="font-size:0.78rem; color:#8b949e; margin-top:0;">
@@ -389,7 +389,7 @@ with st.sidebar:
 
 st.markdown(f"""
 <h1 style="color:#e6edf3; font-size:1.8rem; margin-bottom:0;">
-  ⚡ The Fatigue-Efficiency Frontier
+  ⚡ The Fatigue-Efficiency Analyst
 </h1>
 <p style="color:#8b949e; font-size:0.95rem; margin-top:4px;">
   {league} · {selected_team} · {selected_player}
@@ -439,7 +439,7 @@ with st.spinner("Running models …"):
 # Tab layout
 # ─────────────────────────────────────────────────────────────────────────────
 tab_scatter, tab_timeline, tab_squad, tab_rotation, tab_outliers, tab_research = st.tabs([
-    "📊 Fatigue Frontier",
+    "📊 Fatigue Analyst",
     "📈 Season Timeline",
     "🏟️ Squad View",
     "🔄 Rotation Advisor",
@@ -449,7 +449,7 @@ tab_scatter, tab_timeline, tab_squad, tab_rotation, tab_outliers, tab_research =
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 1 · Fatigue Frontier (main scatter)
+# TAB 1 · Fatigue Analyst (main scatter)
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_scatter:
     st.subheader("Fatigue–Efficiency Scatter")
@@ -573,7 +573,7 @@ with tab_squad:
     )
 
     st.divider()
-    st.subheader("Squad Frontier (All Players)")
+    st.subheader("Squad Analyst (All Players)")
     st.caption(
         "All player-match observations for the selected team. "
         "Stars = outliers maintaining elite efficiency under load."
@@ -854,7 +854,7 @@ with tab_research:
 st.divider()
 st.markdown("""
 <p style="text-align:center; color:#8b949e; font-size:0.78rem; padding:8px 0;">
-  ⚡ Fatigue-Efficiency Frontier &nbsp;·&nbsp;
+  ⚡ Fatigue-Efficiency Analyst &nbsp;·&nbsp;
   Data: API-Football (live) / synthetic demo (offline) &nbsp;·&nbsp;
   Built with Streamlit · Plotly · scikit-learn · statsmodels
 </p>

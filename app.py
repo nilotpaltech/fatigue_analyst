@@ -1,7 +1,7 @@
 """
 app.py
 ──────
-The Fatigue-Efficiency Analyst
+The Fatigue-Efficiency Frontier
 Bundesliga & EPL Physical Load Analytics Platform
 
 Run with:
@@ -137,7 +137,7 @@ def _style_purples(series: pd.Series, vmin: float = 0, vmax: float = 20) -> list
 # Page config
 # ─────────────────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="The Fatigue-Efficiency Analyst",
+    page_title="The Fatigue-Efficiency Frontier",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -235,22 +235,20 @@ hr { border-color: #30363d; }
 # ─────────────────────────────────────────────────────────────────────────────
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_data(league: str, use_live: bool) -> pd.DataFrame:
-    """Load + feature-engineer data. Falls back to mock data on error."""
-    if use_live:
+def load_data(league: str, api_key: str, use_live: bool) -> tuple[pd.DataFrame, str]:
+    """
+    Load + feature-engineer data.
+    Returns (df, source_label) where source_label describes what was loaded.
+    Falls back to mock data on any API error.
+    """
+    if use_live and api_key:
         try:
             from src.data_acquisition import fetch_player_match_logs
-            raw = fetch_player_match_logs(league)
+            raw = fetch_player_match_logs(league, api_key=api_key)
+            return engineer_features(raw), "live"
         except Exception as exc:
-            st.warning(
-                f"⚠️ FBRef live data unavailable ({exc}). "
-                "Falling back to synthetic demo data."
-            )
-            raw = generate_mock_data(league)
-    else:
-        raw = generate_mock_data(league)
-
-    return engineer_features(raw)
+            return engineer_features(generate_mock_data(league)), f"fallback:{exc}"
+    return engineer_features(generate_mock_data(league)), "demo"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -262,7 +260,7 @@ with st.sidebar:
     <div style="padding:12px 0 6px 0;">
       <span style="font-size:1.6rem;">⚡</span>
       <span style="font-size:1.1rem; font-weight:700; color:#58a6ff;">
-        Fatigue-Efficiency Analyst
+        Fatigue-Efficiency Frontier
       </span>
     </div>
     <p style="font-size:0.78rem; color:#8b949e; margin-top:0;">
@@ -272,26 +270,49 @@ with st.sidebar:
 
     st.divider()
 
-    # ── Data source toggle ───────────────────────────────────────────────────
+    # ── Data source ───────────────────────────────────────────────────────────
     st.markdown("**Data Source**")
     use_live_data = st.toggle(
-        "Use Live FBRef Data",
+        "Use Live Data  (API-Football)",
         value=False,
         help=(
-            "Scrapes FBRef directly using pandas.read_html with browser-like headers. "
-            "First load: 5–10 min (40 players × 2 stat pages × ~6s rate-limit delay). "
-            "Results are cached to disk — subsequent loads are instant.\n\n"
-            "Note: FBRef uses Cloudflare protection. If blocked, the app "
-            "automatically falls back to Demo Mode."
+            "Uses API-Football — a free REST API that provides real player "
+            "match stats (passes, dribbles, tackles, minutes) per fixture.\n\n"
+            "Free tier: 100 requests/day. A full league season uses ~381 "
+            "requests total, spread across 4 days. After that, all data is "
+            "served from the local cache for free.\n\n"
+            "Get a free key at: dashboard.api-football.com"
         ),
     )
+
+    api_key = ""
     if use_live_data:
-        st.warning(
-            "🌐 **Live FBRef mode active.**  \n"
-            "First load scrapes ~80 pages at 4–6s intervals (~8 min).  \n"
-            "If FBRef blocks the request, Demo Mode loads automatically.",
-            icon="⏳",
+        st.markdown(
+            "**API Key** — [Get free key ↗](https://dashboard.api-football.com)",
+            unsafe_allow_html=False,
         )
+        api_key = st.text_input(
+            "Paste your API-Football key",
+            type="password",
+            placeholder="xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            help="Register free at dashboard.api-football.com → copy your key",
+        )
+
+        if api_key:
+            from src.data_acquisition import validate_api_key
+            with st.spinner("Validating key …"):
+                valid, msg = validate_api_key(api_key)
+            if valid:
+                st.success(msg)
+            else:
+                st.error(f"❌ {msg}")
+                api_key = ""   # block live load on bad key
+        else:
+            st.info(
+                "Enter your API key above to load real match data.\n\n"
+                "**Demo mode** is active until you paste a key.",
+                icon="🔑",
+            )
     else:
         st.success("🔵 **Demo mode** — synthetic 2024/25 season data.", icon="✅")
 
@@ -308,7 +329,12 @@ with st.sidebar:
 
     # Load data (spinner while waiting)
     with st.spinner("Loading data …"):
-        df_full = load_data(league, use_live=use_live_data)
+        df_full, _data_source = load_data(league, api_key, use_live=use_live_data and bool(api_key))
+
+    # Show fallback warning outside cache so it's always visible
+    if _data_source.startswith("fallback:"):
+        err_msg = _data_source.replace("fallback:", "").strip()
+        st.warning(f"⚠️ Live data unavailable — showing demo data.\n\n_{err_msg}_")
 
     teams = sorted(df_full["squad"].dropna().unique().tolist())
     selected_team = st.selectbox("Team", options=teams)
@@ -363,7 +389,7 @@ with st.sidebar:
 
 st.markdown(f"""
 <h1 style="color:#e6edf3; font-size:1.8rem; margin-bottom:0;">
-  ⚡ The Fatigue-Efficiency Analyst
+  ⚡ The Fatigue-Efficiency Frontier
 </h1>
 <p style="color:#8b949e; font-size:0.95rem; margin-top:4px;">
   {league} · {selected_team} · {selected_player}
@@ -413,7 +439,7 @@ with st.spinner("Running models …"):
 # Tab layout
 # ─────────────────────────────────────────────────────────────────────────────
 tab_scatter, tab_timeline, tab_squad, tab_rotation, tab_outliers, tab_research = st.tabs([
-    "📊 Fatigue Analyst",
+    "📊 Fatigue Frontier",
     "📈 Season Timeline",
     "🏟️ Squad View",
     "🔄 Rotation Advisor",
@@ -423,7 +449,7 @@ tab_scatter, tab_timeline, tab_squad, tab_rotation, tab_outliers, tab_research =
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# TAB 1 · Fatigue Analyst (main scatter)
+# TAB 1 · Fatigue Frontier (main scatter)
 # ══════════════════════════════════════════════════════════════════════════════
 with tab_scatter:
     st.subheader("Fatigue–Efficiency Scatter")
@@ -547,7 +573,7 @@ with tab_squad:
     )
 
     st.divider()
-    st.subheader("Squad View (All Players)")
+    st.subheader("Squad Frontier (All Players)")
     st.caption(
         "All player-match observations for the selected team. "
         "Stars = outliers maintaining elite efficiency under load."
@@ -828,8 +854,8 @@ with tab_research:
 st.divider()
 st.markdown("""
 <p style="text-align:center; color:#8b949e; font-size:0.78rem; padding:8px 0;">
-  ⚡ Fatigue-Efficiency Analyst &nbsp;·&nbsp;
-  Data: FBRef (live) / synthetic demo (offline) &nbsp;·&nbsp;
+  ⚡ Fatigue-Efficiency Frontier &nbsp;·&nbsp;
+  Data: API-Football (live) / synthetic demo (offline) &nbsp;·&nbsp;
   Built with Streamlit · Plotly · scikit-learn · statsmodels
 </p>
 """, unsafe_allow_html=True)

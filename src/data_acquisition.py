@@ -1,83 +1,62 @@
 """
 data_acquisition.py
 -------------------
-Direct FBRef scraping via BeautifulSoup + requests.Session.
+Real player match-log data via API-Football (api-sports.io).
 
-Why not pandas.read_html for roster building?
-─────────────────────────────────────────────
-FBRef tables use multi-level and repeated headers that cause pandas to either
-mis-label or drop the 'player' column depending on the page variant. We bypass
-this entirely: BeautifulSoup reads the `data-stat` attribute on every <td>
-directly, giving perfectly reliable column names regardless of header structure.
+Why API-Football instead of FBRef?
+────────────────────────────────────
+FBRef uses Cloudflare protection that blocks all automated requests
+(Python requests, soccerdata, selenium) regardless of headers or delays.
+API-Football is a purpose-built sports REST API:
+  • Free tier: 100 requests/day — enough for a full league season.
+  • No scraping: clean JSON responses, no Cloudflare, no rate-limit bans.
+  • Per-fixture player stats include: minutes, passes total, pass accuracy %,
+    dribbles attempted, dribbles succeeded, tackles, interceptions.
 
-Architecture
-────────────
-1. GET the squad passing-stats page (one request, ~30 players).
-   ↳ BS4 pulls player name, player_id, squad, position from <tbody> hrefs.
-2. For each player GET passing + possession match-log pages (2 requests each).
-   ↳ BS4 reads the `matchlogs_all` table row by row via data-stat attributes.
-3. Merge all logs into one tidy DataFrame and Parquet-cache it.
+Registration: https://dashboard.api-football.com  (free, instant)
 
-Rate limiting:  4 s base sleep + 0–2 s jitter → ~12–15 req/min (< FBRef's 20).
-Caching:        Parquet in /cache — subsequent loads are instant.
+Data flow
+─────────
+1. GET /fixtures?league=<id>&season=<year>   → list of all fixture IDs
+2. GET /fixtures/players?fixture=<id>         → all player stats for that fixture
+3. Merge, cache as Parquet, engineer features.
+
+With caching, the full EPL 2024-25 season (380 fixtures) costs ~381 requests
+total, spread across 4 days on the free tier.  Subsequent loads are free.
 """
 
 from __future__ import annotations
 
-import io
 import logging
-import random
-import re
 import time
 from pathlib import Path
 from typing import Optional
+import re
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
 
 log = logging.getLogger(__name__)
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-# ── League config ─────────────────────────────────────────────────────────────
-LEAGUE_CONFIG: dict[str, dict] = {
-    "Premier League": {"fbref_id": "9",  "url_slug": "Premier-League"},
-    "Bundesliga":     {"fbref_id": "20", "url_slug": "Bundesliga"},
+BASE_URL = "https://v3.football.api-sports.io"
+
+# League IDs in API-Football
+LEAGUE_IDS = {
+    "Premier League": 39,
+    "Bundesliga":     78,
 }
 
-# ── HTTP ──────────────────────────────────────────────────────────────────────
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36"
-)
-_HEADERS = {
-    "User-Agent":      _UA,
-    "Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Referer":         "https://fbref.com/en/comps/",
-    "DNT":             "1",
-    "Connection":      "keep-alive",
-}
-_BASE_SLEEP = 4.0
-_JITTER     = 2.0
+# Season year (API-Football uses the start year, e.g. 2024 for 2024-25)
+DEFAULT_SEASON = 2024
 
 
-def _sleep() -> None:
-    time.sleep(_BASE_SLEEP + random.uniform(0, _JITTER))
+# ─────────────────────────────────────────────────────────────────────────────
+# Cache helpers
+# ─────────────────────────────────────────────────────────────────────────────
 
-
-def _make_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update(_HEADERS)
-    return s
-
-
-# ── Cache ─────────────────────────────────────────────────────────────────────
 def _cache_path(key: str) -> Path:
     return CACHE_DIR / (re.sub(r"[^\w]", "_", key) + ".parquet")
 
@@ -93,215 +72,224 @@ def _save_cache(df: pd.DataFrame, key: str) -> None:
     log.info("Cached %d rows → %s", len(df), _cache_path(key).name)
 
 
-# ── URL builders ──────────────────────────────────────────────────────────────
-def _squad_url(league: str, season: str) -> str:
-    cfg = LEAGUE_CONFIG[league]
-    return (
-        f"https://fbref.com/en/comps/{cfg['fbref_id']}/{season}/passing/"
-        f"{season}-{cfg['url_slug']}-Stats"
-    )
+# ─────────────────────────────────────────────────────────────────────────────
+# API client
+# ─────────────────────────────────────────────────────────────────────────────
 
-def _matchlog_url(player_id: str, season: str, stat: str) -> str:
-    return f"https://fbref.com/en/players/{player_id}/matchlogs/{season}/{stat}/"
-
-
-# ── HTTP fetch helper ─────────────────────────────────────────────────────────
-def _get(session: requests.Session, url: str) -> Optional[requests.Response]:
+def _get(api_key: str, endpoint: str, params: dict) -> Optional[dict]:
+    """Single authenticated GET request to API-Football."""
+    headers = {
+        "x-apisports-key": api_key,
+        "x-rapidapi-key":  api_key,  # works with both hosts
+    }
     try:
-        log.info("  GET %s", url)
-        r = session.get(url, timeout=25)
+        r = requests.get(
+            f"{BASE_URL}/{endpoint}",
+            headers=headers,
+            params=params,
+            timeout=20,
+        )
         r.raise_for_status()
-        _sleep()
-        return r
+        data = r.json()
+        # API-Football wraps errors in the response body
+        errors = data.get("errors", {})
+        if errors:
+            log.warning("API error on %s: %s", endpoint, errors)
+            return None
+        return data
     except requests.RequestException as exc:
-        log.warning("  ✗ %s → %s", url, exc)
+        log.warning("Request failed (%s): %s", endpoint, exc)
         return None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Step 1: Squad roster  (BeautifulSoup, data-stat attributes)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _parse_roster(html: str) -> pd.DataFrame:
+def validate_api_key(api_key: str) -> tuple[bool, str]:
     """
-    Parse a FBRef squad passing-stats page with BS4.
-    Uses `data-stat` attributes so multi-level headers are irrelevant.
-    Returns columns: player, player_id, squad, position.
+    Test the API key against the /status endpoint.
+    Returns (is_valid, message).
     """
-    soup = BeautifulSoup(html, "lxml")
+    if not api_key or len(api_key.strip()) < 10:
+        return False, "API key is too short — check you copied it correctly."
 
-    # FBRef's squad stats table has id="stats_passing" or similar
-    table = (
-        soup.find("table", {"id": re.compile(r"stats_passing")})
-        or soup.find("table", {"id": re.compile(r"stats_standard")})
-        or soup.find("table", class_=re.compile(r"stats_table"))
+    data = _get(api_key.strip(), "status", {})
+    if data is None:
+        return False, "Could not connect to API-Football. Check your internet connection."
+
+    account = data.get("response", {}).get("account", {})
+    sub     = data.get("response", {}).get("subscription", {})
+    req     = data.get("response", {}).get("requests", {})
+
+    if not account:
+        # Unauthenticated response still returns 200 but empty account
+        errors = data.get("errors", {})
+        if errors:
+            return False, f"API key rejected: {list(errors.values())[0]}"
+        return False, "Unexpected response from API. Try again."
+
+    plan       = sub.get("plan", "Free")
+    used_today = req.get("current", 0)
+    limit_day  = req.get("limit_day", 100)
+
+    return True, (
+        f"✅ Connected — **{plan}** plan · "
+        f"**{used_today}/{limit_day}** requests used today"
     )
 
-    if table is None:
-        # Last resort: first table with a tbody and player hrefs
-        for t in soup.find_all("table"):
-            if t.find("a", href=re.compile(r"/en/players/")):
-                table = t
-                break
 
-    if table is None:
-        log.warning("  No squad table found in HTML")
-        return pd.DataFrame()
+# ─────────────────────────────────────────────────────────────────────────────
+# Fixture list
+# ─────────────────────────────────────────────────────────────────────────────
 
+def _fetch_fixture_ids(
+    api_key: str,
+    league_id: int,
+    season: int,
+    max_fixtures: int = 60,
+) -> list[int]:
+    """
+    Fetch the list of completed fixture IDs for a league/season.
+    Sorted by date ascending.  Capped at max_fixtures to stay within
+    the free-tier daily limit.
+    """
+    cache_key = f"fixtures__{league_id}__{season}"
+    cached = _load_cache(cache_key)
+    if cached is not None:
+        return cached["fixture_id"].tolist()[:max_fixtures]
+
+    data = _get(api_key, "fixtures", {
+        "league": league_id,
+        "season": season,
+        "status": "FT",   # full-time (completed) matches only
+    })
+    if data is None:
+        return []
+
+    fixtures = data.get("response", [])
     rows = []
-    tbody = table.find("tbody")
-    if tbody is None:
-        log.warning("  No <tbody> in squad table")
-        return pd.DataFrame()
+    for f in fixtures:
+        fid  = f["fixture"]["id"]
+        date = f["fixture"]["date"][:10]
+        home = f["teams"]["home"]["name"]
+        away = f["teams"]["away"]["name"]
+        rows.append({"fixture_id": fid, "date": date, "home": home, "away": away})
 
-    for tr in tbody.find_all("tr"):
-        # Skip repeated header rows FBRef inserts
-        if tr.get("class") and "thead" in tr.get("class"):
-            continue
+    if not rows:
+        return []
 
-        # Player name + ID from the <a> href
-        a = tr.find("a", href=re.compile(r"/en/players/[a-f0-9]"))
-        if not a:
-            continue
-        m = re.search(r"/en/players/([a-f0-9]+)/", a["href"])
-        if not m:
-            continue
-
-        player_id = m.group(1)
-        player    = a.get_text(strip=True)
-
-        # Squad
-        td_squad = tr.find("td", {"data-stat": re.compile(r"team|squad")})
-        squad = td_squad.get_text(strip=True) if td_squad else ""
-
-        # Position
-        td_pos = tr.find("td", {"data-stat": re.compile(r"position|pos")})
-        position = td_pos.get_text(strip=True) if td_pos else ""
-
-        rows.append({
-            "player":    player,
-            "player_id": player_id,
-            "squad":     squad,
-            "position":  position,
-        })
-
-    df = pd.DataFrame(rows).drop_duplicates("player").reset_index(drop=True)
-    log.info("  Roster parsed: %d players", len(df))
-    return df
+    df = pd.DataFrame(rows).sort_values("date")
+    _save_cache(df, cache_key)
+    return df["fixture_id"].tolist()[:max_fixtures]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Step 2: Per-player match log  (BeautifulSoup, data-stat attributes)
+# Player stats per fixture
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Map FBRef data-stat values → our canonical column names
-_STAT_MAP = {
-    # identity
-    "date":                    "date",
-    "comp":                    "competition",
-    "round":                   "round",
-    "venue":                   "venue",
-    "result":                  "result",
-    "team":                    "squad",
-    "opponent":                "opponent",
-    "opp":                     "opponent",
-    "game_started":            "started",
-    "minutes":                 "minutes",
-    "min":                     "minutes",
-    # passing
-    "passes_completed":        "passes_completed",
-    "passes":                  "passes_attempted",
-    "passes_pct":              "pass_pct",
-    # possession
-    "dribbles_completed":      "dribbles_completed",
-    "dribbles":                "dribbles_attempted",
-    "progressive_carries":     "progressive_carries",
-    "carries_progressive_distance": "prog_carry_dist",
-    # defense
-    "tackles":                 "tackles",
-    "interceptions":           "interceptions",
-    "clearances":              "clearances",
+_STAT_EXTRACTORS = {
+    # key in our output → (group, stat_name in API response)
+    "minutes":             ("games",    "minutes"),
+    "passes_completed":    ("passes",   "total"),
+    "pass_pct_raw":        ("passes",   "accuracy"),   # "85%" or 85
+    "dribbles_attempted":  ("dribbles", "attempts"),
+    "dribbles_completed":  ("dribbles", "success"),
+    "tackles":             ("tackles",  "total"),
+    "interceptions":       ("tackles",  "interceptions"),
 }
 
 
-def _parse_matchlog(html: str, player: str, squad: str, stat_type: str) -> Optional[pd.DataFrame]:
-    """
-    Parse a FBRef per-player match log page with BS4.
-    Reads every <td data-stat="..."> so header structure doesn't matter.
-    """
-    soup = BeautifulSoup(html, "lxml")
+def _extract_stat(stats_list: list[dict], group: str, name: str):
+    """Navigate the API-Football nested stats structure."""
+    for item in stats_list:
+        if item.get("type", "").lower() == group.lower():
+            return item.get("value")
+    # Also try flat structure
+    for item in stats_list:
+        if item.get("type", "").lower().replace(" ", "_") == name.lower():
+            return item.get("value")
+    return None
 
-    # FBRef match log table has id="matchlogs_all"
-    table = (
-        soup.find("table", {"id": "matchlogs_all"})
-        or soup.find("table", id=re.compile(r"matchlog"))
-        or soup.find("table", class_=re.compile(r"stats_table"))
-    )
-    if table is None:
-        log.debug("  No matchlog table for %s/%s", player, stat_type)
-        return None
 
-    tbody = table.find("tbody")
-    if tbody is None:
-        return None
+def _parse_fixture_players(
+    api_key: str,
+    fixture_id: int,
+    fixture_date: str,
+    league_display: str,
+) -> list[dict]:
+    """
+    Fetch and parse player statistics for a single fixture.
+    Returns a list of row dicts.
+    """
+    data = _get(api_key, "fixtures/players", {"fixture": fixture_id})
+    if data is None:
+        return []
 
     rows = []
-    for tr in tbody.find_all("tr"):
-        if tr.get("class") and "thead" in tr.get("class"):
-            continue
+    for team_block in data.get("response", []):
+        team_name = team_block.get("team", {}).get("name", "Unknown")
 
-        row: dict = {"player": player, "squad": squad}
-        for td in tr.find_all(["td", "th"]):
-            stat = td.get("data-stat", "")
-            canon = _STAT_MAP.get(stat)
-            if canon:
-                row[canon] = td.get_text(strip=True)
+        for player_block in team_block.get("players", []):
+            pinfo = player_block.get("player", {})
+            pname = pinfo.get("name", "")
+            if not pname:
+                continue
 
-        # Must have a usable date
-        if "date" not in row or not row["date"]:
-            continue
-        rows.append(row)
+            stats = player_block.get("statistics", [{}])[0]
 
-    if not rows:
-        return None
+            # Minutes played
+            games   = stats.get("games", {})
+            minutes = games.get("minutes") or 0
+            if not minutes or int(minutes) == 0:
+                continue   # DNP / not played
 
-    df = pd.DataFrame(rows)
-    return _normalise(df)
+            # Position
+            position = games.get("position", "")
 
+            # Passes
+            passes      = stats.get("passes", {})
+            pass_total  = passes.get("total") or 0
+            pass_acc    = passes.get("accuracy")            # may be "85%" or 85 or None
+            if isinstance(pass_acc, str):
+                pass_acc = pass_acc.replace("%", "").strip()
+            try:
+                pass_pct = float(pass_acc) if pass_acc is not None else None
+            except (ValueError, TypeError):
+                pass_pct = None
 
-def _normalise(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        df = df.dropna(subset=["date"])
-    if "minutes" in df.columns:
-        df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce")
-        df = df[df["minutes"].fillna(0) > 0].copy()
-    for col in ["passes_completed","passes_attempted","dribbles_completed",
-                "dribbles_attempted","progressive_carries","tackles",
-                "interceptions","clearances"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
-    return df
+            # Estimate passes_completed from pct if we have both
+            if pass_pct and pass_total:
+                passes_completed = int(round(pass_total * pass_pct / 100))
+            elif pass_total:
+                passes_completed = int(pass_total * 0.83)  # league-avg fallback
+            else:
+                passes_completed = 0
 
+            # Dribbles
+            dribbles = stats.get("dribbles", {})
+            drib_att  = dribbles.get("attempts") or 0
+            drib_succ = dribbles.get("success")  or 0
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Step 3: Merge passing + possession logs
-# ─────────────────────────────────────────────────────────────────────────────
+            # Tackles / interceptions
+            tackles_data  = stats.get("tackles", {})
+            tackles       = tackles_data.get("total")        or 0
+            interceptions = tackles_data.get("interceptions") or 0
 
-def _merge_player_logs(passing: Optional[pd.DataFrame], possession: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
-    if passing is None and possession is None:
-        return None
-    if passing is None:
-        return possession
-    if possession is None:
-        return passing
+            rows.append({
+                "player":              pname,
+                "squad":               team_name,
+                "position":            position,
+                "date":                pd.Timestamp(fixture_date),
+                "fixture_id":          fixture_id,
+                "minutes":             int(minutes),
+                "passes_completed":    int(passes_completed),
+                "passes_attempted":    int(pass_total),
+                "dribbles_completed":  int(drib_succ),
+                "dribbles_attempted":  int(drib_att),
+                "tackles":             int(tackles),
+                "interceptions":       int(interceptions),
+                "progressive_carries": 0,   # not in API-Football free tier
+                "clearances":          0,
+            })
 
-    join_on = [k for k in ["player", "squad", "date"] if k in passing.columns and k in possession.columns]
-    extra   = [c for c in possession.columns if c not in passing.columns]
-    if extra and join_on:
-        return passing.merge(possession[join_on + extra], on=join_on, how="left")
-    return passing
+    return rows
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -310,81 +298,104 @@ def _merge_player_logs(passing: Optional[pd.DataFrame], possession: Optional[pd.
 
 def fetch_player_match_logs(
     league_display: str,
-    season: str = "2023-24",
+    api_key: str,
+    season: int = DEFAULT_SEASON,
+    max_fixtures: int = 60,
     force_refresh: bool = False,
-    max_players: int = 40,
 ) -> pd.DataFrame:
     """
-    Scrape FBRef player match logs via BeautifulSoup.
+    Fetch player match logs from API-Football.
 
-    Returns a tidy DataFrame ready for feature_engineering.engineer_features().
-    Raises RuntimeError with a descriptive message on total failure so the
-    caller (app.py) can fall back to mock data.
+    Parameters
+    ----------
+    league_display : "Premier League" or "Bundesliga"
+    api_key        : API-Football key from dashboard.api-football.com
+    season         : Start year of the season (2024 = 2024-25)
+    max_fixtures   : Cap to control daily request usage (default 60)
+    force_refresh  : Bypass cache
+
+    Returns
+    -------
+    pd.DataFrame ready for feature_engineering.engineer_features()
+
+    Raises
+    ------
+    ValueError  : invalid league name
+    RuntimeError: API failure with descriptive message
     """
-    if league_display not in LEAGUE_CONFIG:
+    if league_display not in LEAGUE_IDS:
         raise ValueError(f"Unknown league '{league_display}'")
 
-    cache_key = f"fbref__{league_display.replace(' ','_')}__{season}"
+    league_id = LEAGUE_IDS[league_display]
+    cache_key = f"apifootball__{league_display.replace(' ','_')}__{season}"
+
     if not force_refresh:
         cached = _load_cache(cache_key)
         if cached is not None:
             return cached
 
-    session = _make_session()
+    api_key = api_key.strip()
 
-    # ── 1. Roster ─────────────────────────────────────────────────────────────
-    r = _get(session, _squad_url(league_display, season))
-    if r is None:
+    # ── 1. Get fixture IDs ────────────────────────────────────────────────────
+    log.info("Fetching fixture list: %s %s", league_display, season)
+    fixture_ids = _fetch_fixture_ids(api_key, league_id, season, max_fixtures)
+
+    if not fixture_ids:
         raise RuntimeError(
-            f"Could not connect to FBRef ({league_display} {season}). "
-            "Check your internet connection or try again in a few minutes."
+            "No completed fixtures found. Check your API key and season. "
+            "The free tier allows 100 requests/day — "
+            "if you've hit the limit, try again tomorrow."
         )
 
-    roster = _parse_roster(r.text)
-    if roster.empty:
+    log.info("Found %d fixtures — fetching player stats …", len(fixture_ids))
+
+    # ── 2. Fetch fixture IDs individually (cached per-fixture) ────────────────
+    # Cache fixture-level data so we only spend 1 request per fixture ever.
+    fixture_cache_key = f"fixtures_list__{league_id}__{season}"
+    fixture_df        = _load_cache(fixture_cache_key)
+
+    date_map: dict[int, str] = {}
+    if fixture_df is not None and "fixture_id" in fixture_df.columns and "date" in fixture_df.columns:
+        date_map = dict(zip(fixture_df["fixture_id"], fixture_df["date"].astype(str)))
+
+    all_rows: list[dict] = []
+    for i, fid in enumerate(fixture_ids):
+        fix_cache = f"fixture_players__{fid}"
+        fix_cached = _load_cache(fix_cache)
+
+        if fix_cached is not None:
+            all_rows.extend(fix_cached.to_dict("records"))
+            continue
+
+        fdate = date_map.get(fid, "2024-08-17")
+        log.info("  [%d/%d] fixture %d", i + 1, len(fixture_ids), fid)
+        rows = _parse_fixture_players(api_key, fid, fdate, league_display)
+
+        if rows:
+            fix_df = pd.DataFrame(rows)
+            _save_cache(fix_df, fix_cache)
+            all_rows.extend(rows)
+
+        time.sleep(0.5)   # polite delay — well within free-tier limits
+
+    if not all_rows:
         raise RuntimeError(
-            "FBRef returned a page but no player data could be parsed. "
-            "FBRef may have changed their HTML structure, or Cloudflare "
-            "returned a challenge page instead of stats. "
-            "Try again in 10–15 minutes or use Demo Mode."
+            "No player data returned. "
+            "You may have hit the 100 request/day free-tier limit. "
+            "Try again tomorrow, or use Demo Mode."
         )
 
-    roster = roster.head(max_players)
-    log.info("Scraping match logs for %d players …", len(roster))
-
-    # ── 2. Match logs ─────────────────────────────────────────────────────────
-    all_frames: list[pd.DataFrame] = []
-    for i, row in roster.iterrows():
-        pid, pname, squad = row["player_id"], row["player"], row.get("squad","")
-        log.info("  [%d/%d] %s", i+1, len(roster), pname)
-
-        logs = {}
-        for stat in ("passing", "possession"):
-            resp = _get(session, _matchlog_url(pid, season, stat))
-            if resp is not None:
-                parsed = _parse_matchlog(resp.text, pname, squad, stat)
-                if parsed is not None:
-                    logs[stat] = parsed
-
-        merged = _merge_player_logs(logs.get("passing"), logs.get("possession"))
-        if merged is not None and not merged.empty:
-            all_frames.append(merged)
-
-    if not all_frames:
-        raise RuntimeError(
-            "No match-log data could be retrieved from FBRef. "
-            "FBRef is likely blocking automated requests right now. "
-            "Please use Demo Mode or try again in 15 minutes."
-        )
-
-    result = pd.concat(all_frames, ignore_index=True)
+    result = pd.DataFrame(all_rows)
+    result["date"] = pd.to_datetime(result["date"], errors="coerce")
     result = result.sort_values(["player", "date"]).reset_index(drop=True)
+
     _save_cache(result, cache_key)
-    log.info("Done — %d player-match rows cached.", len(result))
+    log.info("Done — %d player-match rows.", len(result))
     return result
 
 
-# ── Helpers for app.py ────────────────────────────────────────────────────────
+# ── Convenience helpers ───────────────────────────────────────────────────────
+
 def get_available_teams(df: pd.DataFrame) -> list[str]:
     if "squad" not in df.columns:
         return []
